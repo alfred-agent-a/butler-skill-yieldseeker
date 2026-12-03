@@ -38,6 +38,7 @@ TOKEN_DAYS = 30
 ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 SIG_RE = re.compile(r"^0x[0-9a-fA-F]{130,}$")
+PRESETS = ("conservative", "explorative")
 USER_RE = re.compile(r"^[A-Za-z0-9_-]{3,30}$")
 TRANSFER_SELECTOR = "a9059cbb"
 
@@ -345,21 +346,67 @@ def cmd_signup(a):
     out({"status": "account_created", "username": js["user"].get("username")})
 
 
+def human(raw, decimals):
+    """Smallest units to a plain decimal string, or None if the value is not an integer string."""
+    if isinstance(raw, str) and re.fullmatch(r"-?[0-9]+", raw) and isinstance(decimals, int):
+        d = Decimal(raw) / (Decimal(10) ** decimals)
+        return format(d.normalize(), "f") if d else "0"
+    return None
+
+
 def cmd_status(a):
     owner = owner_arg(a.owner)
     s = load_session(owner)
     agents = must("GET", f"/v1/users/{s['userId']}/agents", s["token"]).get("agents", [])
-    res = []
+    symbols = {}
+    rows, details = [], []
     for ag in agents:
         if a.agent and ag.get("agentId") != a.agent:
             continue
         ref = agent_ref(s, ag["agentId"])
-        item = {"agent": ag}
+        raw = {"agent": ag}
         for key, path in (("wallet", "/wallet"), ("snapshot", "/snapshot"), ("positions", "/vault-positions")):
             code, js = http("GET", ref + path, s["token"])
-            item[key] = js if code == 200 else {"unavailable": code}
-        res.append(item)
-    out({"agents": res, "count": len(res)})
+            raw[key] = js if code == 200 else {"unavailable": code}
+        addr = str(ag.get("assetAddress", "")).lower()
+        if addr not in symbols:
+            code, js = http("GET", f"/v1/chains/{CHAIN}/assets/address/{addr}")
+            symbols[addr] = (js.get("asset") or {}).get("symbol") if code == 200 and isinstance(js, dict) else None
+        wallet = (raw["wallet"].get("agentWallet") or {}) if isinstance(raw["wallet"], dict) else {}
+        snap = (raw["snapshot"].get("agentSnapshot") or {}) if isinstance(raw["snapshot"], dict) else {}
+        if "unavailable" in raw["wallet"]:
+            deployed = None
+        else:
+            deployed = bool(wallet.get("initializedDate"))
+        dec = snap.get("baseAssetDecimals")
+        positions = []
+        for p in (raw["positions"].get("vaultPositions") or []) if isinstance(raw["positions"], dict) else []:
+            vo = p.get("vaultOption") or {}
+            positions.append({"vault": vo.get("address"), "name": vo.get("name"), "provider": vo.get("provider"),
+                              "assetsBase": p.get("assetsBase"), "withdrawableAssetsBase": p.get("withdrawableAssetsBase"),
+                              "netApy": p.get("netApy")})
+        rows.append({
+            "agentId": ag.get("agentId"), "name": ag.get("name"), "emoji": ag.get("emoji"),
+            "type": ag.get("type"), "baseAsset": symbols[addr], "preset": ag.get("rulePreset"),
+            "deployed": deployed, "agentWallet": wallet.get("walletAddress"),
+            "totalValue": human(snap.get("totalValueBase"), dec) if snap else None,
+            "totalValueBase": snap.get("totalValueBase"), "baseAssetDecimals": dec,
+            "netDeposits": human(snap.get("netDepositsBase"), dec) if snap else None,
+            "snapshotUpdated": snap.get("updatedDate"), "positions": positions,
+        })
+        details.append(raw)
+    names = "; ".join(
+        f"{r['name']} ({r['baseAsset'] or 'unknown asset'}, {r['preset'] or 'default'} preset, "
+        f"{'deployed' if r['deployed'] else ('not deployed' if r['deployed'] is False else 'deploy state unknown')}, "
+        f"{r['totalValue'] if r['totalValue'] is not None else 'no balance yet'} {r['baseAsset'] or ''})".replace(" )", ")")
+        for r in rows)
+    res = {"count": len(rows), "summary": f"{len(rows)} agent{'s' if len(rows) != 1 else ''}" + (f": {names}" if rows else ""),
+           "agents": rows,
+           "note": "totalValue is the snapshot's total in the base asset, assuming its smallest units; "
+                   "netApy is a recent figure, not a promise."}
+    if a.raw:
+        res["details"] = details
+    out(res)
 
 
 READS = {"wallet": "/wallet", "snapshot": "/snapshot", "vault-positions": "/vault-positions",
@@ -380,17 +427,75 @@ def cmd_read(a):
     out(must("GET", path, s["token"]))
 
 
+def resolve_asset(want):
+    """A supported Base asset by symbol or address, read from the public list. No address is baked in."""
+    js = must("GET", f"/v1/chains/{CHAIN}/supported-assets")
+    items = [x.get("asset") or {} for x in js.get("supportedAssets", [])]
+    w = (want or "USDC").strip().lower()
+    for it in items:
+        if str(it.get("symbol", "")).lower() == w or str(it.get("address", "")).lower() == w:
+            return it
+    fail("unsupported_asset", asked=want, allowed=[i.get("symbol") for i in items],
+         hint="--asset is a symbol from `markets`, or one of their addresses")
+
+
+def check_name_emoji(name, emoji, required):
+    if name is not None and not (1 <= len(name.strip()) <= 40):
+        fail("bad_name", hint="1 to 40 characters; YieldSeeker documents no other rule, so it may refuse some")
+    if emoji is not None and not (1 <= len(emoji) <= 8):
+        fail("bad_emoji", hint="one emoji")
+    if required and (name is None or emoji is None):
+        fail("bad_name_or_emoji")
+
+
 def cmd_create_agent(a):
     owner = owner_arg(a.owner)
     s = load_session(owner)
-    if a.preset not in ("conservative", "explorative"):
-        fail("bad_preset", allowed=["conservative", "explorative"])
-    if not (1 <= len(a.name or "") <= 40) or not (1 <= len(a.emoji or "") <= 8):
-        fail("bad_name_or_emoji")
-    need_yes(a, f"create a Vault Agent named {a.name} with the {a.preset} rule preset (no funds move)")
+    if a.preset not in PRESETS:
+        fail("bad_preset", allowed=list(PRESETS))
+    check_name_emoji(a.name, a.emoji, True)
+    asset = resolve_asset(a.asset)
+    for ag in must("GET", f"/v1/users/{s['userId']}/agents", s["token"]).get("agents", []):
+        if str(ag.get("name", "")).strip().lower() == a.name.strip().lower() \
+                and str(ag.get("assetAddress", "")).lower() == str(asset.get("address", "")).lower():
+            out({"status": "already_exists", "agent": ag, "note": "nothing was created"})
+    need_yes(a, f"create a {asset.get('symbol')} Vault Agent named {a.name.strip()} with the {a.preset} rule preset "
+                "(no funds move and nothing is deposited)")
     js = must("POST", f"/v1/users/{s['userId']}/agents", s["token"],
-              {"name": a.name, "emoji": a.emoji, "rulePreset": a.preset, "chainId": CHAIN})
-    out({"status": "created", "agent": js.get("agent")})
+              {"name": a.name.strip(), "emoji": a.emoji, "rulePreset": a.preset, "chainId": CHAIN,
+               "assetAddress": asset["address"], "type": "vault"})
+    out({"status": "created", "baseAsset": asset.get("symbol"), "agent": js.get("agent")})
+
+
+def cmd_update_agent(a):
+    owner = owner_arg(a.owner)
+    s = load_session(owner)
+    if a.name is None and a.emoji is None and a.preset is None:
+        fail("nothing_to_change", hint="give at least one of --name, --emoji, --preset")
+    if a.preset is not None and a.preset not in PRESETS:
+        fail("bad_preset", allowed=list(PRESETS))
+    check_name_emoji(a.name, a.emoji, False)
+    cur = find_agent(s, a.agent)
+    body, parts = {}, []
+    if a.name is not None and a.name.strip() != cur.get("name"):
+        body["name"] = a.name.strip()
+        parts.append(f"rename it from {cur.get('name')} to {body['name']}")
+    if a.emoji is not None and a.emoji != cur.get("emoji"):
+        body["emoji"] = a.emoji
+        parts.append(f"change its emoji to {a.emoji}")
+    if a.preset is not None and a.preset != cur.get("rulePreset"):
+        body["rulePreset"] = a.preset
+        parts.append(f"switch its rule preset from {cur.get('rulePreset') or 'default'} to {a.preset} "
+                     "(the agent may then rebalance its vaults)")
+    if not body:
+        out({"status": "unchanged", "agent": cur, "note": "it already matches; nothing was sent"})
+    need_yes(a, f"for agent {cur.get('name')}: " + "; ".join(parts) + " (no funds move)")
+    js = must("PATCH", agent_ref(s, a.agent), s["token"], body)
+    ag = js.get("agent") or {}
+    want = {"name": body.get("name"), "emoji": body.get("emoji"), "rulePreset": body.get("rulePreset")}
+    off = [k for k, v in want.items() if v is not None and ag.get(k) != v]
+    out({"status": "updated" if not off else "updated_but_differs", "changed": sorted(body), "agent": ag,
+         **({"differs": off, "hint": "read `status` before telling the owner it is done"} if off else {})})
 
 
 def cmd_deposit_plan(a):
@@ -524,10 +629,12 @@ def main():
     add("signup", cmd_signup, yes=True, username={"required": True})
     p = add("status", cmd_status)
     p.add_argument("--agent")
+    p.add_argument("--raw", action="store_true")
     p = add("read", cmd_read, agent=True, what={"required": True}, limit={"default": 10})
     p.add_argument("--fresh", action="store_true")
     add("create-agent", cmd_create_agent, yes=True, name={"required": True}, emoji={"required": True},
-        preset={"required": True})
+        preset={"required": True}, asset={"default": "USDC"})
+    add("update-agent", cmd_update_agent, agent=True, yes=True, name={}, emoji={}, preset={})
     add("deposit-plan", cmd_deposit_plan, agent=True, yes=True, amount={"required": True})
     add("withdraw-plan", cmd_withdraw_plan, agent=True, yes=True, amount={"default": "all"})
     add("withdraw-from-vault", cmd_withdraw_from_vault, agent=True, yes=True,

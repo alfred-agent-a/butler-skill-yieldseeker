@@ -62,8 +62,8 @@ All under `/v1/users/{userId}/agents/{agentId}` unless shown. The helper wraps o
 
 | Method | Path | Body | What it does |
 |---|---|---|---|
-| POST | `/v1/users/{userId}/agents` (wrapped: `create-agent`) | `name`, `emoji` (both required); optional `rulePreset`, `chainId`, `assetAddress`, `type`, `assetAddressByRole` | Create an agent. Defaults: Base, USDC, `vault`, `explorative`. Borrow Agents are limited to Team experiment members and Pro users |
-| PATCH | `` (the agent itself) | `name`, `emoji`, `rulePreset` | Rename, change emoji, or switch preset. Presets: `conservative` or `explorative` |
+| POST | `/v1/users/{userId}/agents` (wrapped: `create-agent`; the helper sends `name`, `emoji`, `rulePreset`, `chainId`, `assetAddress`, `type: vault`) | `name`, `emoji` (both required); optional `rulePreset`, `chainId`, `assetAddress`, `type`, `assetAddressByRole` | Create an agent. Defaults: Base, USDC, `vault`, `explorative`. Borrow Agents are limited to Team experiment members and Pro users |
+| PATCH | `` (the agent itself) (wrapped: `update-agent`) | `name`, `emoji`, `rulePreset`, each optional | Rename, change emoji, or switch preset. Presets: `conservative` or `explorative`. The spec wraps each field as a nullable string (null clears it); the API takes plain strings in an ordinary JSON body, and the helper sends only fields that change and never null. Returns `{agent}`. A preset change can make the agent eligible for an early Autoseek run |
 | POST | `/deploy` (wrapped: `deploy`) | none | Deploy the Agent Wallet onchain. Needs the minimum base-asset balance |
 | POST | `/memories` | `content`; optional `managedRuleType` | Add a memory. Changing rules makes the agent eligible for an Autoseek run straight away |
 | PATCH | `/memories/{agentMemoryId}` | `content` and/or `isActive` | Update a memory's text or turn it on or off |
@@ -92,3 +92,15 @@ Sending funds to any outside wallet, changing wallet ownership or blocklists, an
 ## Notes for a shared server
 
 Butler runs many owners from shared servers, so per-IP limits (`login-with-wallet`, `POST /v1/users`) are shared between them. A `rate_limited` answer carries `retryAfterSeconds`: tell the owner it is busy and to try again then. Never loop.
+
+## Base assets and agent names
+
+`GET /v1/chains/8453/supported-assets` (public) lists the base assets a Vault Agent can use. On 3 Dec 2026 it listed USDC, WETH, cbBTC and EURC, with their addresses and decimals. The docs say an omitted `assetAddress` means USDC and an omitted `rulePreset` means `explorative`. The helper always passes both. It resolves `--asset` against this list, so no address lives in the skill.
+
+A Vault Agent needs at least $10 worth of its base asset before it can be deployed. The docs name `USER_MAX_ACTIVE_AGENTS_REACHED` (active-agent limit) and, when reactivating, `USER_ALREADY_HAS_AGENT_FOR_ASSET` (another active agent already uses a non-USDC asset). Creating a second agent on the same non-USDC asset may hit the second; the helper shows the API's answer as written.
+
+The docs set no naming rules for agents. The helper allows 1 to 40 characters (its own limit); underscores worked in a username and in agent names on the live test.
+
+## Reading `snapshot`
+
+`agentSnapshot` carries `totalValueBase`, `netDepositsBase` and `tokenBalances` as strings, with `baseAssetDecimals`. The spec does not say the unit; the helper's `totalValue` and `netDeposits` assume smallest units of the base asset. If a figure looks 10^decimals off, say so and show the raw `totalValueBase`.

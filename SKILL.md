@@ -1,8 +1,8 @@
 ---
 name: yieldseeker
 description: Check, fund and withdraw from your YieldSeeker agent on Base. Every deposit and withdrawal is an unsigned transaction you approve as a card. No rate is ever promised.
-version: 1.0.0
-metadata: {"butler":{"moneyMoving":true,"keywords":["yieldseeker","yield seeker","yieldseeker agent","my yieldseeker","yieldseeker balance","yieldseeker positions","deposit to yieldseeker","add funds to yieldseeker","withdraw from yieldseeker","yieldseeker vault","yieldseeker agent wallet","stablecoin agent"],"requires":{"bins":["acp","bevo-read","cat","python3"]}}}
+version: 1.1.0
+metadata: {"butler":{"moneyMoving":true,"keywords":["yieldseeker","yield seeker","yieldseeker agent","my yieldseeker","yieldseeker balance","yieldseeker positions","deposit to yieldseeker","add funds to yieldseeker","withdraw from yieldseeker","yieldseeker vault","yieldseeker agent wallet","stablecoin agent","rename yieldseeker agent","yieldseeker weth agent"],"requires":{"bins":["acp","bevo-read","cat","python3"]}}}
 ---
 
 ## When to use
@@ -15,7 +15,8 @@ holds stablecoins in its own wallet and spreads them across DeFi lending vaults 
 | What is it, is it safe | `references/explain.md`; no steps |
 | How is my agent doing, what is in it | 1, 2, then 7 |
 | Set up YieldSeeker, sign in | 1 to 6 |
-| Make an agent | 1, 2, then 8 |
+| Make an agent, any supported base asset | 1, 2, then 8 |
+| Rename an agent, change emoji or preset | 1, 2, 7, then 13 |
 | Add funds | 1, 2, 7, 9, 10, 11 |
 | Take money out | 1, 2, 7, 12 if it is in a vault, 9, 10, 11 |
 
@@ -104,8 +105,9 @@ holds stablecoins in its own wallet and spreads them across DeFi lending vaults 
    python3 "$HOME/skills/yieldseeker/scripts/yieldseeker.py" signup --owner <OWNER> --username <USERNAME> --yes
    ```
 
-7. [FIXED] Read the agents. Dollar figures come from `snapshot` and `positions`; say where
-   each came from, never invent an "earned so far":
+7. [FIXED] Read every agent. `summary` and `agents` give each one's name, base asset, preset,
+   `deployed` and total value, and `count` is how many exist: report all of them, not one.
+   Say where each figure came from; never invent an "earned so far":
 
    ```sh
    python3 "$HOME/skills/yieldseeker/scripts/yieldseeker.py" status --owner <OWNER>
@@ -114,15 +116,17 @@ holds stablecoins in its own wallet and spreads them across DeFi lending vaults 
 
    No agent yet: offer step 8. One more number: `read ... --what snapshot --fresh`.
 
-8. [ADAPT] Make an agent. Ask for a name, an emoji, and the preset: `conservative` or
-   `explorative` (`references/explain.md`); never choose for them. After their yes:
+8. [ADAPT] Make an agent. Ask for a name, an emoji, the base asset (`<ASSET>`: `USDC` unless
+   they name another symbol from `markets`, such as `WETH`), and the preset: `conservative`
+   or `explorative` (`references/explain.md`); never choose for them. After their yes:
 
    ```sh
-   python3 "$HOME/skills/yieldseeker/scripts/yieldseeker.py" create-agent --owner <OWNER> --name <NAME> --emoji <EMOJI> --preset <PRESET> --yes
+   python3 "$HOME/skills/yieldseeker/scripts/yieldseeker.py" create-agent --owner <OWNER> --name <NAME> --emoji <EMOJI> --preset <PRESET> --asset <ASSET> --yes
    ```
 
-   It moves nothing. The agent needs at least about $10 of its base asset before it can be
-   deployed (step 11).
+   It moves nothing and deposits nothing: an agent with no money is fine, and stays
+   undeployed. It needs at least about $10 worth of its base asset to deploy (step 11).
+   `already_exists`: say it is already there; do not make it again. Then step 7, to show it.
 
 9. [ADAPT] Build the transaction for the confirmed amount, from `<AGENT>`'s id. Check
    Butler's wallet holds it first (`acp wallet balance --json`). Say the trade-off, then
@@ -165,11 +169,22 @@ holds stablecoins in its own wallet and spreads them across DeFi lending vaults 
     python3 "$HOME/skills/yieldseeker/scripts/yieldseeker.py" withdraw-from-vault --owner <OWNER> --agent <AGENT> --vault <VAULT> --amount <AMOUNT> --yes
     ```
 
+13. [FIXED] Change an agent's name, emoji or preset, only after the owner has said yes to
+    exactly what changes. Pass only the flags being changed. A preset change can make the
+    agent rebalance its vaults: say so. It moves no money:
+
+    ```sh
+    python3 "$HOME/skills/yieldseeker/scripts/yieldseeker.py" update-agent --owner <OWNER> --agent <AGENT> --name <NAME> --emoji <EMOJI> --preset <PRESET> --yes
+    ```
+
+    `updated`: read step 7 and report it. `updated_but_differs`: read step 7 first; say what
+    it shows. `unchanged`: nothing was sent. Never write a script of your own for this.
+
 ## Idempotency and retries
 
 Reads are free; re-run them. Each signing and each send has its own key (`<KEY>:signin`,
 `:deposit`, `:withdraw`). On an error, a timeout or an unclear answer, do not re-run the
-signing or the send, and do not re-run `withdraw-from-vault`, `deploy` or `signup`: look
+signing or the send, and do not re-run `withdraw-from-vault`, `deploy`, `signup`, `create-agent` or `update-agent` blind: look
 the card up instead:
 
 ```sh
@@ -189,6 +204,8 @@ request the owner has asked for. Never re-send under a new key to "fix" a send.
 | `tx_mismatch` | Send nothing. Say the prepared transaction did not match what they confirmed; offer to try later. Never build one another way. |
 | `rate_limited` | Say it is busy; try after `retryAfterSeconds`. No loops. |
 | `more_than_withdrawable` | Say `withdrawableAssetsBase`; offer that or `all`. |
+| `unsupported_asset` | Say which assets `markets` lists; ask which one. |
+| `updated_but_differs` | Read step 7; say what it shows, not what you asked for. |
 | `not_a_vault_agent`, `wrong_chain` | Out of scope here: the YieldSeeker app handles it. |
 | The card was declined or failed | Stop. Nothing moved; ask whether to try again. |
 | `Bad Request` on a send | Butler's wallet policy may block the destination: ask them to check the wallet's policy in the Virtuals app. |
@@ -196,7 +213,7 @@ request the owner has asked for. Never re-send under a new key to "fix" a send.
 
 ## Limits
 
-- Base and Vault Agents only; no borrow agents, other chains, rules, memories or agent chat.
+- Base and Vault Agents only, on a base asset `markets` lists; no borrow agents, other chains, rules, memories or agent chat.
 - Funds leave an Agent Wallet only to Butler's own wallet, by a transaction on a card.
 - The access token lasts 30 days; a new one is a new card.
 - Butler's wallet is a different account from any the owner opened in the app.
