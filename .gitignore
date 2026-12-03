@@ -1,0 +1,7 @@
+validate.py
+replay.py
+stub_bevo.py
+__pycache__/
+*.pyc
+.yieldseeker/
+.github/
