@@ -39,6 +39,7 @@ ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 SIG_RE = re.compile(r"^0x[0-9a-fA-F]{130,}$")
 PRESETS = ("conservative", "explorative")
+AGENT_TYPES = ("vault", "borrow")
 USER_RE = re.compile(r"^[A-Za-z0-9_-]{3,30}$")
 TRANSFER_SELECTOR = "a9059cbb"
 
@@ -196,10 +197,11 @@ def http(method, path, token=None, body=None):
         fail("network", reason=str(e.reason))
 
 
-def must(method, path, token=None, body=None):
+def must(method, path, token=None, body=None, hint=None):
     code, js = http(method, path, token, body)
     if isinstance(js, dict) and "_http_error" in js:
-        fail("api_error", http=code, path=path.split("?")[0], body=js["body"])
+        extra = {"hint": hint} if hint else {}
+        fail("api_error", http=code, path=path.split("?")[0], body=js["body"], **extra)
     return js
 
 
@@ -237,9 +239,37 @@ def find_agent(s, agent_id):
     fail("agent_not_found")
 
 
+def vault_assets():
+    js = must("GET", f"/v1/chains/{CHAIN}/supported-assets")
+    return [x.get("asset") or {} for x in js.get("supportedAssets", [])]
+
+
+def borrow_pairs():
+    js = must("GET", f"/v1/chains/{CHAIN}/borrow-pairs")
+    return js.get("borrowPairs", [])
+
+
 def asset_info(address):
-    js = must("GET", f"/v1/chains/{CHAIN}/assets/address/{address}")
-    return js.get("asset", {})
+    """An asset's symbol and decimals, from the public asset lookup, else from the two public lists."""
+    code, js = http("GET", f"/v1/chains/{CHAIN}/assets/address/{address}")
+    if code == 200 and isinstance(js, dict) and (js.get("asset") or {}).get("decimals") is not None:
+        return js["asset"]
+    pool = vault_assets()
+    for bp in borrow_pairs():
+        pool += [bp.get("collateralAsset") or {}, bp.get("borrowAsset") or {}]
+    for it in pool:
+        if str(it.get("address", "")).lower() == str(address).lower() and it.get("decimals") is not None:
+            return it
+    fail("unknown_asset", hint="YieldSeeker does not list this asset; send nothing")
+
+
+def is_borrow(ag):
+    return str(ag.get("type", "")).lower() == "borrow"
+
+
+def debt_address(ag):
+    roles = ag.get("assetAddressByRole") or {}
+    return roles.get("borrow") if isinstance(roles, dict) else None
 
 
 def agent_wallet(s, agent_id):
@@ -252,9 +282,16 @@ def agent_wallet(s, agent_id):
 
 # ---------- commands ----------
 def cmd_markets(a):
-    js = must("GET", f"/v1/chains/{CHAIN}/supported-assets")
-    out({"chainId": CHAIN, "supportedAssets": js,
-         "note": "Observed rate ranges are what agents achieved, never a promise or a forecast."})
+    vault = [i.get("symbol") for i in vault_assets()]
+    pairs = {}
+    for bp in borrow_pairs():
+        pairs.setdefault((bp.get("collateralAsset") or {}).get("symbol"), []).append((bp.get("borrowAsset") or {}).get("symbol"))
+    out({"chainId": CHAIN,
+         "vaultAgent": {"baseAssets": vault},
+         "borrowAgent": {"collateralToDebt": {k: sorted(set(v)) for k, v in sorted(pairs.items())},
+                         "access": "limited to Team experiment members and Pro users"},
+         "rebalanceAgent": "coming soon: not available in the app or the API",
+         "note": "Read live from YieldSeeker. A pair or asset can disappear when its market fails a check."})
 
 
 def cmd_session(a):
@@ -289,7 +326,7 @@ def cmd_siwe(a):
     ])
     reading = (f"Sign in to YieldSeeker as {owner[:6]}...{owner[-4:]} on Base, valid until "
                f"{expires.strftime('%d %b %Y')} (UTC). Butler can then read your YieldSeeker account, "
-               "create and deploy an agent, and ask the agent to move money between its vaults and its own wallet. "
+               "create and deploy an agent, and ask the agent to move money between its lending positions and its own wallet. "
                "It cannot send money out of the agent wallet: that always needs a separate transaction you approve. "
                "Signing sends no funds and costs no gas.")
     base = os.path.join(home(), "out")
@@ -354,56 +391,94 @@ def human(raw, decimals):
     return None
 
 
+def amount_view(item):
+    """An AgentAmountV1 ({asset, amountRaw, valueUsd}) as plain text, or None."""
+    if not isinstance(item, dict):
+        return None
+    asset = item.get("asset") or {}
+    return {"amount": human(item.get("amountRaw"), asset.get("decimals")), "symbol": asset.get("symbol"),
+            "valueUsd": item.get("valueUsd")}
+
+
 def cmd_status(a):
     owner = owner_arg(a.owner)
     s = load_session(owner)
     agents = must("GET", f"/v1/users/{s['userId']}/agents", s["token"]).get("agents", [])
-    symbols = {}
+    assets = {}
+
+    def info(addr):
+        key = str(addr or "").lower()
+        if key and key not in assets:
+            code, js = http("GET", f"/v1/chains/{CHAIN}/assets/address/{key}")
+            assets[key] = js.get("asset") if code == 200 and isinstance(js, dict) else None
+        return assets.get(key) or {}
+
     rows, details = [], []
     for ag in agents:
         if a.agent and ag.get("agentId") != a.agent:
             continue
         ref = agent_ref(s, ag["agentId"])
+        borrow = is_borrow(ag)
         raw = {"agent": ag}
-        for key, path in (("wallet", "/wallet"), ("snapshot", "/snapshot"), ("positions", "/vault-positions")):
+        reads = [("wallet", "/wallet"), ("snapshot", "/snapshot")]
+        reads.append(("borrowLimits", "/borrow-limits") if borrow else ("positions", "/vault-positions"))
+        for key, path in reads:
             code, js = http("GET", ref + path, s["token"])
             raw[key] = js if code == 200 else {"unavailable": code}
-        addr = str(ag.get("assetAddress", "")).lower()
-        if addr not in symbols:
-            code, js = http("GET", f"/v1/chains/{CHAIN}/assets/address/{addr}")
-            symbols[addr] = (js.get("asset") or {}).get("symbol") if code == 200 and isinstance(js, dict) else None
+        base = info(ag.get("assetAddress"))
+        debt = info(debt_address(ag)) if borrow else None
         wallet = (raw["wallet"].get("agentWallet") or {}) if isinstance(raw["wallet"], dict) else {}
         snap = (raw["snapshot"].get("agentSnapshot") or {}) if isinstance(raw["snapshot"], dict) else {}
-        if "unavailable" in raw["wallet"]:
-            deployed = None
-        else:
-            deployed = bool(wallet.get("initializedDate"))
+        deployed = None if "unavailable" in raw["wallet"] else bool(wallet.get("initializedDate"))
         dec = snap.get("baseAssetDecimals")
-        positions = []
-        for p in (raw["positions"].get("vaultPositions") or []) if isinstance(raw["positions"], dict) else []:
-            vo = p.get("vaultOption") or {}
-            positions.append({"vault": vo.get("address"), "name": vo.get("name"), "provider": vo.get("provider"),
-                              "assetsBase": p.get("assetsBase"), "withdrawableAssetsBase": p.get("withdrawableAssetsBase"),
-                              "netApy": p.get("netApy")})
-        rows.append({
+        balances = []
+        for token, amount in (snap.get("tokenBalances") or {}).items():
+            meta = info(token) if ADDR_RE.match(str(token)) else {}
+            balances.append({"token": meta.get("symbol") or token, "raw": amount,
+                             "amount": human(amount, meta.get("decimals")) if meta else None})
+        row = {
             "agentId": ag.get("agentId"), "name": ag.get("name"), "emoji": ag.get("emoji"),
-            "type": ag.get("type"), "baseAsset": symbols[addr], "preset": ag.get("rulePreset"),
+            "type": ag.get("type"), "preset": ag.get("rulePreset"),
+            ("collateralAsset" if borrow else "baseAsset"): base.get("symbol"),
             "deployed": deployed, "agentWallet": wallet.get("walletAddress"),
             "totalValue": human(snap.get("totalValueBase"), dec) if snap else None,
             "totalValueBase": snap.get("totalValueBase"), "baseAssetDecimals": dec,
             "netDeposits": human(snap.get("netDepositsBase"), dec) if snap else None,
-            "snapshotUpdated": snap.get("updatedDate"), "positions": positions,
-        })
+            "snapshotBalances": balances, "snapshotUpdated": snap.get("updatedDate"),
+        }
+        if borrow:
+            row["debtAsset"] = (debt or {}).get("symbol")
+            bl = (raw["borrowLimits"].get("borrowLimits") or {}) if isinstance(raw["borrowLimits"], dict) else {}
+            row["borrow"] = {"debt": amount_view(bl.get("debt")), "borrowAmount": amount_view(bl.get("borrowAmount")),
+                             "maxDebt": amount_view(bl.get("maxDebt")), "freeCollateral": amount_view(bl.get("freeCollateral")),
+                             "riskResponse": bl.get("riskResponse"), "problem": bl.get("problem")}
+        else:
+            row["positions"] = []
+            for p in (raw["positions"].get("vaultPositions") or []) if isinstance(raw["positions"], dict) else []:
+                vo = p.get("vaultOption") or {}
+                row["positions"].append({"vault": vo.get("address"), "name": vo.get("name"), "provider": vo.get("provider"),
+                                         "assetsBase": p.get("assetsBase"),
+                                         "withdrawableAssetsBase": p.get("withdrawableAssetsBase"),
+                                         "netApy": p.get("netApy")})
+        rows.append(row)
         details.append(raw)
-    names = "; ".join(
-        f"{r['name']} ({r['baseAsset'] or 'unknown asset'}, {r['preset'] or 'default'} preset, "
-        f"{'deployed' if r['deployed'] else ('not deployed' if r['deployed'] is False else 'deploy state unknown')}, "
-        f"{r['totalValue'] if r['totalValue'] is not None else 'no balance yet'} {r['baseAsset'] or ''})".replace(" )", ")")
-        for r in rows)
-    res = {"count": len(rows), "summary": f"{len(rows)} agent{'s' if len(rows) != 1 else ''}" + (f": {names}" if rows else ""),
+
+    def line(r):
+        kind = "Borrow Agent" if str(r["type"]).lower() == "borrow" else "Vault Agent"
+        if kind == "Borrow Agent":
+            assets_txt = f"collateral {r.get('collateralAsset') or '?'}, debt {r.get('debtAsset') or '?'}"
+        else:
+            assets_txt = f"{r.get('baseAsset') or 'unknown asset'}"
+        state = "deployed" if r["deployed"] else ("not deployed" if r["deployed"] is False else "deploy state unknown")
+        bal = r["totalValue"] if r["totalValue"] is not None else "no balance yet"
+        unit = r.get("collateralAsset") or r.get("baseAsset") or ""
+        return f"{r['name']} ({kind}, {assets_txt}, {r['preset'] or 'default'} preset, {state}, value {bal} {unit})".replace(" )", ")")
+
+    res = {"count": len(rows),
+           "summary": f"{len(rows)} agent{'s' if len(rows) != 1 else ''}" + ((": " + "; ".join(line(r) for r in rows)) if rows else ""),
            "agents": rows,
-           "note": "totalValue is the snapshot's total in the base asset, assuming its smallest units; "
-                   "netApy is a recent figure, not a promise."}
+           "note": "totalValue is the snapshot's total in the base (collateral) asset, assuming smallest units; for a "
+                   "Borrow Agent it is collateral minus debt and can be below zero. netApy is a recent figure, not a promise."}
     if a.raw:
         res["details"] = details
     out(res)
@@ -411,7 +486,8 @@ def cmd_status(a):
 
 READS = {"wallet": "/wallet", "snapshot": "/snapshot", "vault-positions": "/vault-positions",
          "balance-sheet": "/balance-sheet", "actions": "/actions", "insights": "/insights",
-         "historic-position": "/historic-position", "rule-boundaries": "/rule-boundaries"}
+         "historic-position": "/historic-position", "rule-boundaries": "/rule-boundaries",
+         "borrow-limits": "/borrow-limits", "effective-rules": "/memories/effective-rules"}
 
 
 def cmd_read(a):
@@ -427,16 +503,12 @@ def cmd_read(a):
     out(must("GET", path, s["token"]))
 
 
-def resolve_asset(want):
-    """A supported Base asset by symbol or address, read from the public list. No address is baked in."""
-    js = must("GET", f"/v1/chains/{CHAIN}/supported-assets")
-    items = [x.get("asset") or {} for x in js.get("supportedAssets", [])]
-    w = (want or "USDC").strip().lower()
+def match_asset(items, want):
+    w = (want or "").strip().lower()
     for it in items:
-        if str(it.get("symbol", "")).lower() == w or str(it.get("address", "")).lower() == w:
+        if w and (str(it.get("symbol", "")).lower() == w or str(it.get("address", "")).lower() == w):
             return it
-    fail("unsupported_asset", asked=want, allowed=[i.get("symbol") for i in items],
-         hint="--asset is a symbol from `markets`, or one of their addresses")
+    return None
 
 
 def check_name_emoji(name, emoji, required):
@@ -451,20 +523,65 @@ def check_name_emoji(name, emoji, required):
 def cmd_create_agent(a):
     owner = owner_arg(a.owner)
     s = load_session(owner)
+    kind = (a.type or "vault").strip().lower()
+    if kind == "rebalance":
+        fail("agent_type_not_supported", hint="the Rebalance Agent is coming soon; YieldSeeker rejects requests to create it")
+    if kind not in AGENT_TYPES:
+        fail("agent_type_not_supported", allowed=list(AGENT_TYPES), hint="--type is vault or borrow")
     if a.preset not in PRESETS:
         fail("bad_preset", allowed=list(PRESETS))
     check_name_emoji(a.name, a.emoji, True)
-    asset = resolve_asset(a.asset)
-    for ag in must("GET", f"/v1/users/{s['userId']}/agents", s["token"]).get("agents", []):
-        if str(ag.get("name", "")).strip().lower() == a.name.strip().lower() \
-                and str(ag.get("assetAddress", "")).lower() == str(asset.get("address", "")).lower():
-            out({"status": "already_exists", "agent": ag, "note": "nothing was created"})
-    need_yes(a, f"create a {asset.get('symbol')} Vault Agent named {a.name.strip()} with the {a.preset} rule preset "
+    name = a.name.strip()
+    body = {"name": name, "emoji": a.emoji, "rulePreset": a.preset, "chainId": CHAIN, "type": kind}
+    if kind == "vault":
+        if a.borrow_asset:
+            fail("borrow_asset_needs_borrow_type", hint="a Vault Agent has one asset; for a loan use --type borrow")
+        items = vault_assets()
+        asset = match_asset(items, a.asset or "USDC")
+        if not asset:
+            fail("unsupported_asset", asked=a.asset, allowed=[i.get("symbol") for i in items],
+                 hint="--asset is a Vault Agent base asset from `markets`, or its address")
+        body["assetAddress"] = asset["address"]
+        debt = None
+        what = (f"create a {asset.get('symbol')} Vault Agent named {name} with the {a.preset} rule preset "
                 "(no funds move and nothing is deposited)")
-    js = must("POST", f"/v1/users/{s['userId']}/agents", s["token"],
-              {"name": a.name.strip(), "emoji": a.emoji, "rulePreset": a.preset, "chainId": CHAIN,
-               "assetAddress": asset["address"], "type": "vault"})
-    out({"status": "created", "baseAsset": asset.get("symbol"), "agent": js.get("agent")})
+    else:
+        if not a.asset or not a.borrow_asset:
+            fail("borrow_needs_pair", hint="give --asset (the collateral) and --borrow-asset (the debt), a pair from `markets`")
+        pairs = borrow_pairs()
+        coll = match_asset([bp.get("collateralAsset") or {} for bp in pairs], a.asset)
+        if not coll:
+            fail("unsupported_collateral", asked=a.asset,
+                 allowed=sorted({(bp.get("collateralAsset") or {}).get("symbol") for bp in pairs}))
+        options = [bp.get("borrowAsset") or {} for bp in pairs
+                   if str((bp.get("collateralAsset") or {}).get("address", "")).lower() == str(coll["address"]).lower()]
+        debt = match_asset(options, a.borrow_asset)
+        if not debt:
+            fail("unsupported_pair", collateral=coll.get("symbol"), asked=a.borrow_asset,
+                 allowedDebt=sorted({o.get("symbol") for o in options}),
+                 hint="no usable market for that pair right now")
+        body["assetAddress"] = coll["address"]
+        body["assetAddressByRole"] = {"borrow": debt["address"]}
+        asset = coll
+        what = (f"create a Borrow Agent named {name}: collateral {coll.get('symbol')}, debt {debt.get('symbol')}, "
+                f"{a.preset} rule preset. No funds move and nothing is deposited. It borrows against collateral, so "
+                "a falling collateral price can mean losses or liquidation; it borrows nothing until a nonzero borrow "
+                "amount is set, which this skill cannot set yet")
+    for ag in must("GET", f"/v1/users/{s['userId']}/agents", s["token"]).get("agents", []):
+        same = (str(ag.get("name", "")).strip().lower() == name.lower()
+                and str(ag.get("assetAddress", "")).lower() == str(asset.get("address", "")).lower()
+                and str(ag.get("type", "")).lower() == kind
+                and (kind == "vault" or str(debt_address(ag) or "").lower() == str(debt["address"]).lower()))
+        if same:
+            out({"status": "already_exists", "agent": ag, "note": "nothing was created"})
+    need_yes(a, what)
+    hint = None
+    if kind == "borrow":
+        hint = ("Borrow Agents are limited to Team experiment members and Pro users; if the answer says the "
+                "type is not supported or not allowed, the account does not have access. Tell the owner as it is.")
+    js = must("POST", f"/v1/users/{s['userId']}/agents", s["token"], body, hint=hint)
+    out({"status": "created", "type": kind, "baseAsset": asset.get("symbol"),
+         **({"debtAsset": debt.get("symbol")} if debt else {}), "agent": js.get("agent")})
 
 
 def cmd_update_agent(a):
@@ -486,7 +603,7 @@ def cmd_update_agent(a):
     if a.preset is not None and a.preset != cur.get("rulePreset"):
         body["rulePreset"] = a.preset
         parts.append(f"switch its rule preset from {cur.get('rulePreset') or 'default'} to {a.preset} "
-                     "(the agent may then rebalance its vaults)")
+                     "(the agent may then rebalance its positions)")
     if not body:
         out({"status": "unchanged", "agent": cur, "note": "it already matches; nothing was sent"})
     need_yes(a, f"for agent {cur.get('name')}: " + "; ".join(parts) + " (no funds move)")
@@ -504,11 +621,20 @@ def cmd_deposit_plan(a):
     ag = find_agent(s, a.agent)
     if ag.get("chainId") != CHAIN:
         fail("wrong_chain", hint="this skill handles Base agents only")
+    if str(ag.get("type", "")).lower() not in AGENT_TYPES:
+        fail("agent_type_not_supported", hint="only Vault and Borrow Agents exist today")
     asset_addr = ag.get("assetAddress")
     asset = asset_info(asset_addr)
     raw = to_raw(a.amount, int(asset.get("decimals", 0)))
     wallet = agent_wallet(s, a.agent)
-    need_yes(a, f"prepare an unsigned transfer of {a.amount} {asset.get('symbol')} into agent {ag.get('name')}")
+    if is_borrow(ag) and not a.accept_borrow_limits:
+        fail("borrow_funding_needs_ack",
+             hint=("Funding a Borrow Agent: tell the owner it borrows against this collateral and can be liquidated; "
+                   "that it borrows nothing until a borrow amount is set, which Butler cannot set; and that Butler cannot "
+                   "close its loan position or take collateral out of the lending market. Only after they accept that, "
+                   "rerun with --accept-borrow-limits."))
+    role = "collateral" if is_borrow(ag) else "base asset"
+    need_yes(a, f"prepare an unsigned transfer of {a.amount} {asset.get('symbol')} ({role}) into agent {ag.get('name')}")
     tx = must("POST", agent_ref(s, a.agent) + "/prepare-deposit", s["token"], {"amountRaw": str(raw)}).get("transaction", {})
     data = (tx.get("data") or "").lower()
     problems = []
@@ -517,7 +643,7 @@ def cmd_deposit_plan(a):
     if str(tx.get("from", "")).lower() != owner.lower():
         problems.append("sender is not the owner's wallet")
     if str(tx.get("to", "")).lower() != str(asset_addr).lower():
-        problems.append("destination is not the agent's base asset contract")
+        problems.append("destination is not the agent's base asset (collateral) contract")
     if str(tx.get("value", "0")) not in ("0", "0x0", ""):
         problems.append("it carries native value")
     body = data[2:] if data.startswith("0x") else data
@@ -535,15 +661,35 @@ def cmd_deposit_plan(a):
          "summary": f"Transfer {a.amount} {asset.get('symbol')} from the owner's wallet to the agent's wallet on Base"})
 
 
+def pick_withdraw_asset(ag, want):
+    """Which asset to take out. A Vault Agent has one; a Borrow Agent has collateral and debt."""
+    base = ag.get("assetAddress")
+    debt = debt_address(ag) if is_borrow(ag) else None
+    w = (want or "").strip().lower()
+    if not w or w in ("base", "collateral"):
+        return base, False
+    if w in ("debt", "borrowed", "borrow") and debt:
+        return debt, True
+    for addr in (base, debt):
+        if addr and (w == str(addr).lower() or w == str(asset_info(addr).get("symbol", "")).lower()):
+            return addr, addr != base
+    fail("bad_withdraw_asset", hint="--asset is the base asset" + (" (collateral) or the debt asset" if debt else ""))
+
+
 def cmd_withdraw_plan(a):
     owner = owner_arg(a.owner)
     s = load_session(owner)
     ag = find_agent(s, a.agent)
     if ag.get("chainId") != CHAIN:
         fail("wrong_chain", hint="this skill handles Base agents only")
-    asset = asset_info(ag.get("assetAddress"))
+    if str(ag.get("type", "")).lower() not in AGENT_TYPES:
+        fail("agent_type_not_supported", hint="only Vault and Borrow Agents exist today")
+    addr, explicit = pick_withdraw_asset(ag, a.asset)
+    asset = asset_info(addr)
     body = {}
-    label = "everything idle in the agent wallet"
+    if explicit:
+        body["assetAddress"] = addr
+    label = f"everything idle in the agent wallet ({asset.get('symbol')})"
     if a.amount and a.amount != "all":
         body["amountRaw"] = str(to_raw(a.amount, int(asset.get("decimals", 0))))
         label = f"{a.amount} {asset.get('symbol')}"
@@ -563,17 +709,27 @@ def cmd_withdraw_plan(a):
         problems.append("calldata is empty")
     if problems:
         fail("tx_mismatch", problems=problems, hint="send nothing; tell the owner")
+    note = ("Only idle balance in the agent wallet leaves this way. Money still in a vault must come out first "
+            "(withdraw-from-vault).")
+    if is_borrow(ag):
+        note = ("Only idle balance in the agent wallet leaves this way. It does not close a loan or take collateral "
+                "out of a lending market; this skill cannot close a Borrow Agent's position yet.")
     out({"txs": [{"to": tx["to"], "data": tx["data"], "chain_id": CHAIN}], "op": "withdraw",
          "agentWallet": wallet, "summary": f"Withdraw {label} from the agent wallet to the owner's wallet on Base",
-         "note": "Only idle balance leaves this way; money in a vault must be brought out first (withdraw-from-vault)."})
+         "note": note})
 
 
 def cmd_withdraw_from_vault(a):
     owner = owner_arg(a.owner)
     s = load_session(owner)
     ag = find_agent(s, a.agent)
+    if is_borrow(ag):
+        fail("borrow_agent_not_supported",
+             hint=("withdraw-from-position on a Borrow Agent closes a loan position: it can repay debt and sell collateral. "
+                   "This skill does not offer it. Idle collateral or borrowed tokens can leave with withdraw-plan; tell the "
+                   "owner that closing a loan is not available from Butler yet."))
     if str(ag.get("type", "")).lower() != "vault":
-        fail("not_a_vault_agent", hint="withdraw-from-position here is for Vault Agents only")
+        fail("not_a_vault_agent", hint="withdraw-from-vault is for Vault Agents only")
     if not ADDR_RE.match(a.vault or ""):
         fail("bad_vault", hint="--vault is a vault address from `read vault-positions`")
     pos = must("GET", agent_ref(s, a.agent) + "/vault-positions", s["token"]).get("vaultPositions", [])
@@ -605,6 +761,16 @@ def cmd_simple_post(path_suffix, what):
     return run
 
 
+def cmd_deploy(a):
+    owner = owner_arg(a.owner)
+    s = load_session(owner)
+    ag = find_agent(s, a.agent)
+    need = "about $100 worth of its collateral" if is_borrow(ag) else "about $10 worth of its base asset"
+    need_yes(a, f"deploy agent {ag.get('name')} on-chain (it must already hold {need} in its wallet; no funds move from you)")
+    out({"status": "ok", "response": must("POST", agent_ref(s, a.agent) + "/deploy", s["token"], {},
+                                          hint="a standard account needs the minimum already in the agent wallet")})
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -633,14 +799,14 @@ def main():
     p = add("read", cmd_read, agent=True, what={"required": True}, limit={"default": 10})
     p.add_argument("--fresh", action="store_true")
     add("create-agent", cmd_create_agent, yes=True, name={"required": True}, emoji={"required": True},
-        preset={"required": True}, asset={"default": "USDC"})
+        preset={"required": True}, asset={}, borrow_asset={}, type={"default": "vault"})
     add("update-agent", cmd_update_agent, agent=True, yes=True, name={}, emoji={}, preset={})
-    add("deposit-plan", cmd_deposit_plan, agent=True, yes=True, amount={"required": True})
-    add("withdraw-plan", cmd_withdraw_plan, agent=True, yes=True, amount={"default": "all"})
+    p = add("deposit-plan", cmd_deposit_plan, agent=True, yes=True, amount={"required": True})
+    p.add_argument("--accept-borrow-limits", action="store_true")
+    add("withdraw-plan", cmd_withdraw_plan, agent=True, yes=True, amount={"default": "all"}, asset={})
     add("withdraw-from-vault", cmd_withdraw_from_vault, agent=True, yes=True,
         vault={"required": True}, amount={"required": True})
-    add("deploy", cmd_simple_post("/deploy", "deploy agent {agent} on-chain (needs its base-asset minimum already in its wallet)"),
-        agent=True, yes=True)
+    add("deploy", cmd_deploy, agent=True, yes=True)
     add("deposit-made", cmd_simple_post("/deposit-made", "tell YieldSeeker agent {agent} that a deposit has confirmed so it allocates it now"),
         agent=True, yes=True)
     a = ap.parse_args()

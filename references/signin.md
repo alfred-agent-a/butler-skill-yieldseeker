@@ -47,8 +47,8 @@ first. It never signs a message it did not build.
 
 ## What this token lets Butler do
 
-Read the account and its agents; create and deploy a Vault Agent; ask an agent to bring
-money out of a vault into its own wallet. It cannot send money out of an Agent Wallet:
+Read the account and its agents; create and deploy Vault and Borrow Agents; ask a Vault
+Agent to bring money out of a vault into its own wallet. It cannot send money out of an Agent Wallet:
 that is a transaction only the account's wallet can send, so each one is a card.
 
 ## Whose account this is
